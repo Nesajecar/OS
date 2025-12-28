@@ -1,0 +1,170 @@
+Odlično.
+Ovo je sad pravi **GRUB-compatible 32-bitni boot stub**, i vidi se da si prešao iz BIOS-real-mode faze u **Protected Mode kernel entry point**.
+Sad ću ti dati analizu *upravo za README fajl* — kao što si tražio: detaljno, ali razumljivo i stručno, objašnjeno “kao da pišeš developerski dnevnik”.
+
+---
+
+## 🧠 README: Analiza `boot.asm` (GRUB multiboot loader)
+
+### 🔍 Pregled
+
+Ovaj fajl predstavlja **početnu tačku OS-a** koji se učitava pomoću **GRUB-a**.
+Za razliku od ranijeg BIOS-bootloadera koji je radio u 16-bitnom real mode-u i koristio `INT 13h` i `INT 10h` prekide, ovaj kod se izvršava već u **32-bitnom protected mode-u**.
+To znači da GRUB već obavlja sve prljave poslove (učitavanje kernela, postavljanje memorije, isključivanje BIOS-a, itd.),
+a naš zadatak je samo da preuzmemo kontrolu i pozovemo C funkciju `kmain`.
+
+---
+
+## 🔢 1. Multiboot header
+
+```asm
+    dd 0x1BADB002          ; magic number (Multiboot header)
+    dd 0x00000000          ; flags
+    dd -(0x1BADB002 + 0x00000000) ; checksum
+```
+
+### 🧩 Objašnjenje:
+
+Ova tri reda su **Multiboot header**, koji GRUB koristi da prepozna naš kernel kao validan multiboot program.
+
+| Polje        | Značenje       | Napomena                                                                                                                  |
+| ------------ | -------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `0x1BADB002` | "magic number" | GRUB traži ovu konstantu da bi znao da kernel podržava Multiboot specifikaciju                                            |
+| `0x00000000` | flags          | Određuje dodatne opcije (npr. da li kernel traži informacije o memoriji, komandnoj liniji, itd.) — ovde je sve isključeno |
+| `-(...)`     | checksum       | Mora biti takav da zbir sva tri broja = 0 (mod 2³²) — GRUB proverava da li je header validan                              |
+
+Drugim rečima:
+👉 Ako sabereš prva tri reda kao 32-bitne vrednosti, rezultat mora biti 0.
+To je GRUB-ov način da proveri da fajl nije oštećen i da je zaista *Multiboot-kompatibilan kernel*.
+
+---
+
+## 🚀 2. Ulazna tačka
+
+```asm
+global start
+extern kmain
+
+start:
+    cli 
+    mov esp, stack_space
+    call kmain
+    hlt
+```
+
+### 🔹 `global start`
+
+Označava da je labela `start` **vidljiva linkeru** — drugim rečima, to je tačka na koju GRUB prenosi kontrolu kada učita kernel u memoriju.
+U linker skripti obično se ovo definiše kao `_start` ili `start`, i to je *entry point*.
+
+### 🔹 `extern kmain`
+
+Govori assembleru da postoji C funkcija `kmain()` u drugom fajlu (obično `kernel.c`) —
+na nju se poziva kad kernel krene da radi.
+
+### 🔹 `cli`
+
+Isključuje sve prekide (Clear Interrupt Flag).
+Ovo se radi da ne bi došlo do prekida pre nego što kernel postavi sopstvene prekidne rutine.
+Na ovoj tački još uvek nema IDT-a (Interrupt Descriptor Table).
+
+### 🔹 `mov esp, stack_space`
+
+Postavlja **stack pointer** na kraj rezervisanog prostora za stek.
+Drugim rečima — ovde ručno "pravimo" stek za kernel.
+
+Bez ovog, C funkcije (kao `kmain`) bi se srušile čim pokušaju da koriste lokalne promenljive,
+jer stek ne bi bio postavljen.
+
+### 🔹 `call kmain`
+
+Poziva glavnu funkciju kernela napisanu u C-u.
+Od ovog trenutka, kontrola prelazi na C kod — tvoj OS "živi" dalje u C-u.
+
+### 🔹 `hlt`
+
+Nakon što `kmain()` završi (ako ikad završi), procesor se zaustavlja (`HLT`).
+To je bezbedan način da CPU ne luta po memoriji ako kernel završi izvršavanje.
+
+---
+
+## ⚠️ 3. HaltKernel petlja
+
+```asm
+HaltKernel:
+    cli
+    hlt
+    jmp HaltKernel
+```
+
+Ovo je **sigurna petlja za zaustavljanje sistema**.
+Ako kernel naiđe na fatalnu grešku, može skočiti ovde (`jmp HaltKernel`) da bi se procesor zaustavio.
+
+Kombinacija `cli` i `hlt` je standardni način da procesor stane i ne prima više prekide.
+
+---
+
+## 🧱 4. Sekcija `.bss` (steck memorija)
+
+```asm
+section .bss
+resb 8192
+stack_space:
+```
+
+Ova sekcija **rezerviše 8 KB memorije za stek** (8192 bajta).
+`resb` znači *reserve bytes* — dakle, ne inicijalizuje ih, samo ih rezerviše.
+Etiketa `stack_space` označava početak te memorije (odnosno kraj steka, pošto stek raste unazad).
+
+Drugim rečima:
+
+* CPU će smanjivati `ESP` kako funkcije pozivaju nove funkcije.
+* To je tvoj kernel stek dok sistem ne postavi pravi stek u okviru memorijskog menadžera.
+
+---
+
+## 📜 5. GNU Stack oznaka
+
+```asm
+section .note.GNU-stack noalloc noexec nowrite progbits
+```
+
+Ova linija je tehnički detalj za GNU linker i loader.
+Kaže mu da ova sekcija:
+
+* ne treba da se učita (`noalloc`),
+* nije izvršna (`noexec`),
+* nije za pisanje (`nowrite`).
+
+Ovim se izbegavaju upozorenja prilikom linkovanja i obezbeđuje da kod bude pravilno formatiran za ELF binarni format (što GRUB očekuje).
+
+---
+
+## 📘 Ukratko — šta se ovde dešava:
+
+| Faza                                                                             | Opis |
+| -------------------------------------------------------------------------------- | ---- |
+| 1️⃣ GRUB učitava kernel ELF fajl i proverava Multiboot header.                   |      |
+| 2️⃣ GRUB postavlja CPU u 32-bitni Protected Mode i prenosi kontrolu na `start:`. |      |
+| 3️⃣ Kernel isključuje prekide i postavlja stek.                                  |      |
+| 4️⃣ Kernel poziva C funkciju `kmain()`.                                          |      |
+| 5️⃣ Kada `kmain()` završi, CPU se zaustavlja (`hlt`).                            |      |
+
+---
+
+## 🧩 Ključna razlika u odnosu na BIOS bootloader
+
+| BIOS Boot                                         | GRUB Boot                                                             |
+| ------------------------------------------------- | --------------------------------------------------------------------- |
+| Radi u 16-bit real mode-u                         | Radi u 32-bit protected mode-u                                        |
+| Moraš ručno učitavati kernel sa diska (`INT 13h`) | GRUB to radi za tebe                                                  |
+| Koristi BIOS prekide (`INT 10h`, `INT 16h`)       | BIOS je već isključen; koristiš direktan pristup memoriji i portovima |
+| Tvoj bootloader = 512 bajta                       | Tvoj kernel može biti ELF fajl bilo koje veličine                     |
+| Moraš prebacivati režime ručno                    | GRUB te već prebacio u 32-bit i predao kontrolu                       |
+
+---
+
+Ako hoćeš, sledeći korak može biti tvoja **`kernel.c` analiza** — da napišemo u README-u kako C funkcija `kmain()` preuzima sistem (video inicijalizacija, ispis teksta, itd.).
+Pošalji mi taj fajl i napravićemo nastavak u istom stilu (profesionalno objašnjenje, kao za tehničku dokumentaciju).
+
+Hoćeš da krenemo i sa `kernel.c` odmah?

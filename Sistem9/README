@@ -1,0 +1,368 @@
+Sjajno — sve je tu, sad samo treba da to središ za README i da povežemo sve kockice: **boot (GRUB + multiboot stub)** → **linker** → **kernel.c + vga** → **grub.cfg**.
+Spremio sam ti kompletan, stručan i praktičan opis (na srpskom) koji možeš odmah da zalepiš u README. Uključio sam i **analizu grešaka** u `vga.c` + ispravke, objašnjenje `linker.ld` i kako sve to radi zajedno sa tvojim `boot.asm` (start labelom).
+
+Idemo redom.
+
+---
+
+# README — analiza i uputstvo (GRUB + kernel + VGA)
+
+## Kratki pregled
+
+Projekat sadrži:
+
+* `boot.asm` — **multiboot stub** (GRUB-compatible entry). Postavlja stack, poziva `kmain`.
+* `kernel.c` — `kmain()` — inicijalizuje ekran i ispisuje banner.
+* `vga.c`, `vga.h` — jednostavan VGA tekst drajver koji piše u video memoriju (`0xB8000`).
+* `stdint.h` — fiksne veličine tipova.
+* `linker.ld` — linker skripta koja postavlja loadaddress (1 MiB) i segmente.
+* `grub.cfg` — GRUB konfiguracija za učitavanje kernela.
+
+Cilj: GRUB učita ELF kernel i preda mu kontrolu (multiboot). Kernel radi u 32-bitnom protected modu (GRUB već prebacio CPU).
+
+---
+
+## Povezanost fajlova — tok izvršavanja
+
+1. **GRUB** (bootloader) učitava ELF fajl `boot/kernel` (tvoj linked kernel).
+2. GRUB proverava **Multiboot header** i prebacuje kontrolu na simbol `start` u `boot.asm`.
+3. `boot.asm`:
+
+   * isključuje prekide (`cli`),
+   * postavlja `esp` na `stack_space` (rezervisani `.bss`),
+   * poziva `kmain()` iz `kernel.c`.
+4. `kmain()` (C) zove `Reset()` i `print()` iz `vga.c` da očisti ekran i ispiše ASCII banner.
+5. Ako se `kmain()` vrati — kod iz `boot.asm` radi `hlt`.
+
+---
+
+## `boot.asm` (kratko) — šta radi i zašto
+
+Relevantni delovi (već si poslao):
+
+```asm
+dd 0x1BADB002          ; Multiboot magic
+dd 0x00000000          ; flags
+dd -(0x1BADB002 + 0x00000000) ; checksum
+
+global start
+extern kmain
+
+start:
+    cli 
+    mov esp, stack_space
+    call kmain
+    hlt
+```
+
+* **Multiboot header** (tri `dd`) omogućava GRUB-u da prepozna kernel. Zbir ta tri 32-bit broja mora biti 0 (checksum).
+* `start` je entry point (linker treba da postavi ENTRY na `start`).
+* `mov esp, stack_space` — postavlja stack pointer (obavezno pre poziva C koda).
+* `call kmain` — prelaz u C svet.
+
+Povezivanje: linker.ld ima `ENTRY(start)`, tako da GRUB skače upravo na ovaj label.
+
+---
+
+## `linker.ld` — šta radi i zašto je važan
+
+Sadržaj (skraćeno):
+
+```ld
+OUTPUT_FORMAT(elf32-i386)
+ENTRY(start)
+
+PHDRS {
+  text PT_LOAD FLAGS(5);
+  data PT_LOAD FLAGS(6);
+}
+
+SECTIONS {
+  . = 0x00100000;         /* link address = 1 MiB */
+  .text : { *(.text) } :text
+  .data : { *(.data) } :data
+  .bss  : { *(.bss) } :data
+}
+```
+
+Ključne tačke:
+
+* `. = 0x00100000;` — linker postavlja sve sekcije tako da njihov *virtual/physical* load address počinje na **1 MiB** (0x0010 0000). To je uobičajeno za multiboot kernela — GRUB će presložiti modul tako da odgovara linkovanom adresnom prostoru ili ga učitati u taj prostor.
+* `.text` se mapira u PT_LOAD `text` segment (RX — read+exec).
+* `.data` i `.bss` u PT_LOAD `data` segment (RW).
+* `ENTRY(start)` — ulazna tačka programa je `start` label u `boot.asm`.
+
+Napomena: zato `boot.asm` ima `global start` i `start` je stvarno prva instr. koju GRUB očekuje.
+
+---
+
+## `grub.cfg` — kako GRUB zna šta da učita
+
+```cfg
+menuentry "Hamex" {
+    multiboot /boot/kernel
+    boot
+}
+```
+
+* GRUB traži `/boot/kernel` unutar ISO/FS gde je instaliran.
+* Pri pravljenju ISO-a ili instalacije, obavezno kopiraj buildovani `kernel` na `isodir/boot/kernel` pre izgradnje ISO.
+
+---
+
+## `kernel.c` — šta radi
+
+```c
+#include "vga.h"
+
+void kmain(void)
+{
+    Reset();
+    print("...banner...\r\n");
+}
+```
+
+* `kmain()` poziva `Reset()` da obriše ekran i postavi poziciju kursora, zatim poziva `print()` da ispiše ASCII banner.
+* `kmain()` je prva C funkcija koju GRUB/bootstub poziva.
+
+---
+
+## `vga.c` / `vga.h` — kako radi VGA text mode (detaljno)
+
+### Šta znaš o VGA text modu
+
+* Memorija za text-mode počinje na fizičkoj adresi `0xB8000`.
+* Jedna "ćelija" (pozicija na ekranu) je 16-bit (`uint16_t`): **donjih 8 bitova = ASCII karakter**, **gornjih 8 bitova = atribut (foreground/background)**.
+* Atribut (8 bitova) = `(bg << 4) | fg`. Kada smestiš u high-byte ćelije, preračuna se u `(bg<<12)|(fg<<8)`, na način kako je kod napravljen.
+
+### Kod koji imaš
+
+Glavne promenljive:
+
+```c
+uint16_t column = 0;
+uint16_t line = 0;
+uint16_t * const vga = (uint16_t *const) 0xB8000;
+const uint16_t defaultColor = (COLOR8_LIGHT_GREY << 8) | (COLOR8_BLACK << 12);
+uint16_t currentColor = defaultColor;
+#define width 80
+#define height 25
+```
+
+* `defaultColor` je složeno tako da high-byte bude `(bg<<4)|fg` pomeren na high-byte — računici su ispravni (ekvivalent `((bg<<4)|fg) << 8`).
+* `vga[y * width + x] = ' ' | defaultColor;` — kombinuje ASCII `' '` (low byte) sa atributom (high byte).
+
+### Funkcije
+
+* `Reset()` — briše ekran tako što postavlja sve ćelije na `' '` sa default atributom i resetuje `line` i `column`.
+* `newLine()` — pomera `line++` ili ako je poslednji red — poziva `scrollUp()`.
+* `scrollUp()` — pomera sve linije gore (copy), i čisti poslednji red.
+* `print(const char *s)` — prolazi kroz string i procesuira `\n`, `\r`, `\t` i ostale karaktere; smešta `*s | currentColor` u `vga[line * width + column++]`.
+
+---
+
+## Važne **GREŠKE** u `vga.c` (i kako ih ispraviti)
+
+Tvoj originalni `vga.c` ima nekoliko bugova koji će ili lomiti ponašanje (UB) ili uzrokovati pogrešan ispis:
+
+1. **`scrollUp()`** — petlja kopiranja koristi `for (uint16_t y = 0; y < height; y++) { vga[(y-1)* width + x] = vga[y*width+x]; }`
+
+   * Problem: kad `y = 0` indeksiraš `(y-1)` → podflow u unsigned i zapisuješ izvan bafera.
+   * **Ispravka**: počni od `y = 1` i kopiraj u `y-1`:
+
+     ```c
+     for (uint16_t y = 1; y < height; y++) {
+         for (uint16_t x = 0; x < width; x++) {
+             vga[(y-1)*width + x] = vga[y*width + x];
+         }
+     }
+     ```
+
+2. **Tab (`\t`) obrada** — uslov je `if (column =width)` što je *dodela*, ne poređenje.
+
+   * **Ispravka**: `if (column == width)`.
+
+3. **Tab obračun** — kad tab prelazi granicu, zovi `newLine()` pre računanja, i tabLen računaj korektno; tvoj kod radi uglavnom OK ali obrati pažnju na redosled.
+
+4. **Ispis karaktera** — koristi eksplicitnu konverziju na `uint16_t` kad kombinuješ:
+
+   ```c
+   vga[line * width + (column++)] = ((uint16_t)(uint8_t)*s) | currentColor;
+   ```
+
+   Tako izbegavaš ekstenziju sign bitova ili neočekivan padding.
+
+5. **scrollUp** posle kopiranja poslednjeg reda mora da popuni blank atribut `${currentColor}`.
+
+6. **Korišćenje `line` i `column`** — pazi na granice: `if (column >= width)` umesto `==` da bude robustnije.
+
+---
+
+### Ispravljena verzija `vga.c` (predlog)
+
+(Naglasak: samo minimalne promene da popravi bugove i bude čitljivije.)
+
+```c
+#include "vga.h"
+#include "stdint.h"
+
+uint16_t column = 0;
+uint16_t line = 0;
+uint16_t * const vga = (uint16_t *const) 0xB8000;
+const uint16_t defaultColor = (COLOR8_LIGHT_GREY << 8) | (COLOR8_BLACK << 12);
+uint16_t currentColor = defaultColor;
+
+void Reset() {
+    line = 0;
+    column = 0;
+    currentColor = defaultColor;
+
+    for (uint16_t y = 0; y < height; y++) {
+        for (uint16_t x = 0; x < width; x++) {
+            vga[y * width + x] = (uint16_t)(' ') | defaultColor;
+        }   
+    }
+}
+
+void newLine() {
+    if (line < height - 1) {
+        line++;
+        column = 0;
+    } else {
+        scrollUp();
+        column = 0;
+    }
+}
+
+void scrollUp() {
+    /* move lines up */
+    for (uint16_t y = 1; y < height; y++) {
+        for (uint16_t x = 0; x < width; x++) {
+            vga[(y-1) * width + x] = vga[y * width + x];
+        }
+    }
+    /* clear last line */
+    for (uint16_t x = 0; x < width; x++) {
+        vga[(height-1) * width + x] = (uint16_t)(' ') | currentColor;
+    }
+}
+
+void print(const char *s) {
+    while (*s) {
+        switch (*s) {
+            case '\n':
+                newLine();
+                break;
+            case '\r':
+                column = 0;
+                break;
+            case '\t': {
+                if (column >= width) {
+                    newLine();
+                }
+                uint16_t tabLen = 4 - (column % 4);
+                while (tabLen != 0) {
+                    vga[line * width + (column++)] = (uint16_t)(' ') | currentColor;
+                    if (column >= width) { newLine(); break; }
+                    tabLen--;
+                }
+                break;
+            }
+            default:
+                if (column >= width) {
+                    newLine();
+                }
+                vga[line * width + (column++)] = (uint16_t)(uint8_t)(*s) | currentColor;
+                break;
+        }
+        s++;
+    }
+}
+```
+
+Te izmene uklanjaju UB i daju robusniji ispis.
+
+---
+
+## `stdint.h` — što ti treba da znaš
+
+Tipovi su standardni fiksne širine. Primer:
+
+```c
+typedef signed char int8_t;
+typedef unsigned short uint16_t;
+typedef signed long int32_t;
+...
+```
+
+Važno: u freestanding kernelu ne koristiš `<stdbool.h>` — često definišeš svoj `bool` ili koristiš `uint8_t` kao ti je odgovaralo. U tvojoj verziji nema `bool` definicije; ako ti treba, dodaj `typedef uint8_t bool; #define true 1 #define false 0`.
+
+---
+
+## Kako to sve kompajlirati i testirati (praktično)
+
+Primer toolchain-a: **i386-elf-gcc** ili *gcc -m32* sa odgovarajućim cross-toolchain-om. Evo jednog radnog seta komandi (primer za Linux sa `i386-elf-gcc` i `nasm`):
+
+1. **Assemble boot.asm**
+
+```bash
+nasm -f elf32 boot.asm -o boot.o
+```
+
+2. **Compile C sources**
+
+```bash
+i386-elf-gcc -m32 -ffreestanding -O2 -c kernel.c -o kernel.o
+i386-elf-gcc -m32 -ffreestanding -O2 -c vga.c -o vga.o
+```
+
+3. **Link** (koristi linker.ld)
+
+```bash
+i386-elf-ld -m elf_i386 -T linker.ld boot.o kernel.o vga.o -o kernel
+```
+
+4. **Pravljenje ISO sa GRUB-om** (za testiranje u QEMU):
+
+```bash
+mkdir -p isodir/boot/grub
+cp kernel isodir/boot/kernel
+cp grub.cfg isodir/boot/grub/grub.cfg
+grub-mkrescue -o os.iso isodir
+qemu-system-i386 -cdrom os.iso
+```
+
+Alternative: ako GRUB nije dostupan, možeš i direktno pokrenuti ELF u QEMU sa `-kernel` ako odgovara, ali ispravan postupak za Multiboot je gore.
+
+---
+
+## Dodatne preporuke i napomene
+
+* **Stack**: u `boot.asm` postavljaš stack na `stack_space` (8 KB). To je OK za početak; kasnije ćeš hteti da postaviš punojači stek ili kreiraš virtuelnu memoriju/heap.
+* **Protected mode**: GRUB će već biti prebacio CPU u 32-bit. Ako u nekom loaderu sam prelaziš na protected mode, moraš postaviti GDT i stack ručno; ovde ti to GRUB radi.
+* **Volatile**: `vga` pokazivač može ostati `volatile` ako ti compiler radi optimizacije koje ne želiš da preskoče. Bolje: `volatile uint16_t * const vga = (volatile uint16_t * const) 0xB8000;`.
+* **Boje i atributi**: budi konzistentan u konstrukciji atributa; možeš definisati makro:
+
+  ```c
+  #define VGA_ENTRY(ch, fg, bg) ( (uint16_t)(ch) | (((uint16_t)((bg<<4)|fg)) << 8) )
+  ```
+* **Testiranje**: koristi `qemu-system-i386 -cdrom os.iso` ili `-drive file=fat.img,format=raw` sa GRUB instalacijom.
+
+---
+
+## Zaključak — kako se sve uklapa sa tvojim `boot.asm`
+
+* `boot.asm` (multiboot stub) i `linker.ld` zajedno određuju gde kod leži (1 MiB). GRUB učitava ELF i skače na `start`.
+* `start` postavlja `esp` i poziva `kmain`. Tvoj C kernel preuzima kontrolu.
+* `vga.c` piše direktno u VRAM (`0xB8000`) i time **ne koristi BIOS**. To znači da si zapravo već **izlazio iz BIOS-funkcija** — bravo! (GRUB je to sredio umesto teb — prebacio je modu i učitao kernel).
+* Posle toga, možeš dalje raditi kernel u C-u, i koristiš ASM samo za niskonivojske operacije (interrupt stubovi, port I/O, GDT/IDT setup).
+
+---
+
+Ako želiš, mogu odmah:
+
+* 1. generisati gotov Markdown README (svaki odlomak gore formatiran kao sekcija),
+* 2. pripremiti ispravljenu `vga.c` fajl u punom obliku da zamenjuješ postojeći,
+* 3. dati pune build skripte (Makefile) za `i386-elf-gcc + grub-mkrescue + qemu`.
+
+Koju od te tri opcije želiš odmah da dobijes?
